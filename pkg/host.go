@@ -194,12 +194,6 @@ type OutgoingPacket struct {
 // unsent. The caller can correct or skip packets[queued] before retrying the
 // remaining suffix. An empty batch succeeds on an open host.
 func (h *Host) SendBatch(packets []OutgoingPacket) (queued int, err error) {
-	// Keep caller buffer copies outside the critical section, as in Peer.Send.
-	copies := make([]*Packet, len(packets))
-	for i, out := range packets {
-		copies[i] = copyPacketIn(out.Packet)
-	}
-
 	if err := h.lockOpen(); err != nil {
 		return 0, err
 	}
@@ -211,7 +205,7 @@ func (h *Host) SendBatch(packets []OutgoingPacket) (queued int, err error) {
 		if err != nil {
 			return i, err
 		}
-		if err := h.engine.Send(raw, out.ChannelID, copies[i]); err != nil {
+		if err := h.engine.Send(raw, out.ChannelID, out.Packet); err != nil {
 			return i, err
 		}
 	}
@@ -238,7 +232,7 @@ func (h *Host) Broadcast(channelID uint8, packet *Packet) error {
 		if wrapped.raw.State != core.PeerStateConnected {
 			continue
 		}
-		if err := h.engine.Send(wrapped.raw, channelID, corePacket); err != nil {
+		if err := h.engine.SendOwned(wrapped.raw, channelID, corePacket); err != nil {
 			errs = append(errs, err)
 		}
 	}

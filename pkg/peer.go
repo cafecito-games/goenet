@@ -160,7 +160,7 @@ func (p *Peer) Send(channelID uint8, packet *Packet) error {
 	}
 	defer p.host.mu.Unlock()
 	p.host.engine.SetServiceTime(p.host.nowMs())
-	return p.host.engine.Send(raw, channelID, corePacket)
+	return p.host.engine.SendOwned(raw, channelID, corePacket)
 }
 
 // Disconnect queues a graceful ENet-compatible disconnect request.

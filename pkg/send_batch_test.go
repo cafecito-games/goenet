@@ -4,6 +4,7 @@
 package goenet
 
 import (
+	"errors"
 	"net/netip"
 	"testing"
 
@@ -149,5 +150,40 @@ func BenchmarkConcurrentEnqueue(b *testing.B) {
 				}
 			})
 		})
+	}
+}
+
+func TestSendBatchRejectedPrefixSkipsPayloadCopies(t *testing.T) {
+	host, _ := newTestHost()
+	packet := &Packet{Data: make([]byte, 4096)}
+	batch := []OutgoingPacket{{Packet: packet}, {Packet: packet}}
+	allocs := testing.AllocsPerRun(100, func() {
+		if n, err := host.SendBatch(batch); n != 0 || !errors.Is(err, ErrNilPeer) {
+			t.Fatalf("SendBatch returned (%d, %v)", n, err)
+		}
+	})
+	require.Zero(t, allocs)
+}
+
+func TestSendBatchFragmentsShareSingleSnapshot(t *testing.T) {
+	host, sock := newTestHost()
+	p := mustConnectAndVerifyPeer(t, host, sock, "127.0.0.1:9001", 1)
+	packet := &Packet{Data: make([]byte, 2*int(p.raw.MTU)), Flags: PacketFlagReliable}
+	for i := range packet.Data {
+		packet.Data[i] = 42
+	}
+	n, err := host.SendBatch([]OutgoingPacket{{Peer: p, Packet: packet}})
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+	clear(packet.Data)
+	queue := &p.raw.OutgoingSendReliableCommands
+	require.Greater(t, queue.Len(), 1)
+	snapshot := queue.Front().Value().Packet
+	for elem := queue.Front(); elem != nil; elem = elem.Next() {
+		cmd := elem.Value()
+		require.Same(t, snapshot, cmd.Packet)
+		fragment := cmd.Command.Payload.(*protocol.SendFragment)
+		require.Same(t, &snapshot.Data[fragment.FragmentOffset], &fragment.Data[0])
+		require.Equal(t, byte(42), fragment.Data[0])
 	}
 }

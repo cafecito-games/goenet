@@ -592,3 +592,46 @@ func TestBandwidthThrottleQueuesBandwidthLimitCommandWhenRecalculationRequested(
 		t.Fatalf("outgoing bandwidth = %d, want 1600", limit.OutgoingBandwidth)
 	}
 }
+
+func TestBandwidthLimitLargeBudgetAndRecovery(t *testing.T) {
+	host, _ := newTestHost(t)
+	p := mustConnectedPeer(t, host)
+	run := func(now uint32) {
+		t.Helper()
+		if err := host.throttle.Run(now, host.peers, host.queueOutgoingControlCommand, host.logger); err != nil {
+			t.Fatal(err)
+		}
+	}
+	host.BandwidthLimit(1000, 5_000_000)
+	p.OutgoingDataTotal = 10_000_000
+	run(1000)
+	if p.PacketThrottle != 16 {
+		t.Fatalf("expected half throttle, got %d", p.PacketThrottle)
+	}
+	limit := p.OutgoingCommands.Front().Value().Command.Payload.(*iprotocol.BandwidthLimit)
+	if limit.IncomingBandwidth != 1000 {
+		t.Fatalf("advertised incoming bandwidth = %d", limit.IncomingBandwidth)
+	}
+	host.BandwidthLimit(0, 0)
+	run(2000)
+	if p.PacketThrottle != packetThrottleScale {
+		t.Fatalf("throttle after removing limit = %d", p.PacketThrottle)
+	}
+	limit = p.OutgoingCommands.Back().Value().Command.Payload.(*iprotocol.BandwidthLimit)
+	if limit.IncomingBandwidth != 0 || limit.OutgoingBandwidth != 0 {
+		t.Fatal("cleared limits were not advertised")
+	}
+}
+
+func TestBandwidthLimitFromPeerWithoutHostBudget(t *testing.T) {
+	host, _ := newTestHost(t)
+	p := mustConnectedPeer(t, host)
+	p.IncomingBandwidth = 1000
+	p.OutgoingDataTotal = 4000
+	if err := host.throttle.Run(1000, host.peers, host.queueOutgoingControlCommand, host.logger); err != nil {
+		t.Fatal(err)
+	}
+	if p.PacketThrottle != 8 {
+		t.Fatalf("expected quarter throttle, got %d", p.PacketThrottle)
+	}
+}

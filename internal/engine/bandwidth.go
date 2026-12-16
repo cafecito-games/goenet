@@ -30,12 +30,16 @@ type bandwidthThrottler struct {
 	epoch              uint32
 	limitedPeers       uint32
 	needsRecalculation bool
+	clearLimits        bool
 }
 
 // SetBudgets updates the host's incoming/outgoing caps and schedules a
 // per-peer recomputation on the next throttle pass. A value of zero on either
 // argument disables the corresponding limit.
 func (t *bandwidthThrottler) SetBudgets(incoming, outgoing uint32) {
+	if incoming == 0 && outgoing == 0 && (t.incomingBudget != 0 || t.outgoingBudget != 0) {
+		t.clearLimits = true
+	}
 	t.incomingBudget = incoming
 	t.outgoingBudget = outgoing
 	t.needsRecalculation = true
@@ -91,9 +95,6 @@ func (t *bandwidthThrottler) Run(
 	if elapsedTime < defaultBandwidthThrottleInterval {
 		return nil
 	}
-	if t.outgoingBudget == 0 && t.incomingBudget == 0 {
-		return nil
-	}
 
 	t.epoch = serviceTime
 
@@ -102,49 +103,48 @@ func (t *bandwidthThrottler) Run(
 		return nil
 	}
 
-	dataTotal := uint32(math.MaxUint32)
-	bandwidth := uint32(math.MaxUint32)
-	throttle := uint32(0)
+	// Even a 5 MB/s budget over one second overflows a uint32 product.
+	dataTotal := uint64(math.MaxUint64)
+	budget := uint64(math.MaxUint64)
 	bandwidthLimit := uint32(0)
 	t.limitedPeers = bandwidthLimitedPeerCount(peers)
 	needsAdjustment := t.limitedPeers > 0
+	if !needsAdjustment && t.outgoingBudget == 0 && t.incomingBudget == 0 && !t.clearLimits {
+		// A peer may have withdrawn its last advertised limit.
+		for _, p := range peers {
+			if isBandwidthThrottlePeer(p) && p.PacketThrottleLimit < packetThrottleScale {
+				setThrottleLimit(p, packetThrottleScale)
+			}
+		}
+		return nil
+	}
 
 	if t.outgoingBudget != 0 {
 		dataTotal = 0
-		bandwidth = (t.outgoingBudget * elapsedTime) / 1000
+		budget = uint64(t.outgoingBudget) * uint64(elapsedTime) / 1000
 		for _, p := range peers {
 			if !isBandwidthThrottlePeer(p) {
 				continue
 			}
-			dataTotal += p.OutgoingDataTotal
+			dataTotal += uint64(p.OutgoingDataTotal)
 		}
 	}
 
 	for peersRemaining > 0 && needsAdjustment {
 		needsAdjustment = false
-		if dataTotal <= bandwidth {
-			throttle = packetThrottleScale
-		} else {
-			throttle = (bandwidth * packetThrottleScale) / dataTotal
-		}
+		throttle := bandwidthThrottle(budget, dataTotal)
 
 		for _, p := range peers {
 			if !isBandwidthThrottlePeer(p) || p.IncomingBandwidth == 0 || p.OutgoingBandwidthThrottleEpoch == serviceTime {
 				continue
 			}
 
-			peerBandwidth := (p.IncomingBandwidth * elapsedTime) / 1000
-			if (throttle*p.OutgoingDataTotal)/packetThrottleScale <= peerBandwidth {
+			peerBandwidth := uint64(p.IncomingBandwidth) * uint64(elapsedTime) / 1000
+			if uint64(throttle)*uint64(p.OutgoingDataTotal)/uint64(packetThrottleScale) <= peerBandwidth {
 				continue
 			}
 
-			p.PacketThrottleLimit = (peerBandwidth * packetThrottleScale) / p.OutgoingDataTotal
-			if p.PacketThrottleLimit == 0 {
-				p.PacketThrottleLimit = 1
-			}
-			if p.PacketThrottle > p.PacketThrottleLimit {
-				p.PacketThrottle = p.PacketThrottleLimit
-			}
+			setThrottleLimit(p, max(1, bandwidthThrottle(peerBandwidth, uint64(p.OutgoingDataTotal))))
 			logger.Debug(
 				"peer throttle limited",
 				"peer_id", p.IncomingPeerID,
@@ -158,26 +158,19 @@ func (t *bandwidthThrottler) Run(
 
 			needsAdjustment = true
 			peersRemaining--
-			bandwidth -= peerBandwidth
+			budget -= peerBandwidth
 			dataTotal -= peerBandwidth
 		}
 	}
 
 	if peersRemaining > 0 {
-		if dataTotal <= bandwidth {
-			throttle = packetThrottleScale
-		} else {
-			throttle = (bandwidth * packetThrottleScale) / dataTotal
-		}
+		throttle := bandwidthThrottle(budget, dataTotal)
 
 		for _, p := range peers {
 			if !isBandwidthThrottlePeer(p) || p.OutgoingBandwidthThrottleEpoch == serviceTime {
 				continue
 			}
-			p.PacketThrottleLimit = throttle
-			if p.PacketThrottle > p.PacketThrottleLimit {
-				p.PacketThrottle = p.PacketThrottleLimit
-			}
+			setThrottleLimit(p, throttle)
 			p.IncomingDataTotal = 0
 			p.OutgoingDataTotal = 0
 		}
@@ -189,7 +182,11 @@ func (t *bandwidthThrottler) Run(
 
 	t.needsRecalculation = false
 	peersRemaining = connectedPeerCount(peers)
-	bandwidth = t.incomingBudget
+	if t.incomingBudget == 0 && t.outgoingBudget == 0 && !t.clearLimits {
+		return nil
+	}
+	t.clearLimits = false
+	bandwidth := t.incomingBudget
 	needsAdjustment = true
 	if bandwidth == 0 {
 		bandwidthLimit = 0
@@ -202,7 +199,7 @@ func (t *bandwidthThrottler) Run(
 				if !isBandwidthThrottlePeer(p) || p.IncomingBandwidthThrottleEpoch == serviceTime {
 					continue
 				}
-				if p.OutgoingBandwidth > 0 && p.OutgoingBandwidth >= bandwidthLimit {
+				if p.OutgoingBandwidth == 0 || p.OutgoingBandwidth >= bandwidthLimit {
 					continue
 				}
 
@@ -240,6 +237,24 @@ func (t *bandwidthThrottler) Run(
 	}
 
 	return nil
+}
+
+func bandwidthThrottle(budget, total uint64) uint32 {
+	if total <= budget {
+		return packetThrottleScale
+	}
+	// The quotient is below packetThrottleScale. The product fits because
+	// total is bounded by the sum of the peer slots' uint32 byte counters.
+	return uint32(budget * uint64(packetThrottleScale) / total) //nolint:gosec // quotient is strictly below 32.
+}
+
+func setThrottleLimit(p *peer.Peer, limit uint32) {
+	// A stream of only unreliable packets may never get an ACK to raise its
+	// throttle after a budget clamp. Preserve independent RTT reductions.
+	if p.PacketThrottle == p.PacketThrottleLimit || p.PacketThrottle > limit {
+		p.PacketThrottle = limit
+	}
+	p.PacketThrottleLimit = limit
 }
 
 // BandwidthLimit updates the host bandwidth caps and schedules peer recomputation.

@@ -1121,3 +1121,71 @@ func (p *testPeer) mustInFlightReliable(t *testing.T) *ipeer.OutgoingCommand {
 }
 
 var _ isocket.DatagramSocket = (*testsupport.FakeSocket)(nil)
+
+func TestSendUnreliableFragmentsPromotedBeforeSequenceWrap(t *testing.T) {
+	host, _ := newSizedTestHost(t, 1400)
+	p := mustConnectedPeer(t, host)
+	channel := p.Channels[0]
+	channel.OutgoingUnreliableSequenceNumber = math.MaxUint16
+	packet := &core.Packet{Data: make([]byte, 2000)}
+	require.NoError(t, host.Send(p, 0, packet))
+	require.Zero(t, packet.Flags)
+	require.Zero(t, channel.OutgoingUnreliableSequenceNumber)
+	require.Equal(t, uint16(2), channel.OutgoingReliableSequenceNumber)
+	require.Zero(t, p.OutgoingCommands.Len())
+	require.Equal(t, 2, p.OutgoingSendReliableCommands.Len())
+	for elem := p.OutgoingSendReliableCommands.Front(); elem != nil; elem = elem.Next() {
+		require.Equal(t, iprotocol.CommandSendFragment, elem.Value().Command.Header.Command)
+	}
+}
+
+func TestFlushHonorsReliableWindowAndResumesAfterAcknowledgement(t *testing.T) {
+	host, sock := newSizedTestHost(t, 1400)
+	p := mustConnectedPeer(t, host)
+	host.runtime[p].windowSize = 4096
+	for range 8 {
+		require.NoError(t, host.Send(p, 0, &core.Packet{Flags: core.PacketFlagReliable, Data: make([]byte, 600)}))
+	}
+	require.NoError(t, host.Flush(t.Context()))
+	require.Equal(t, uint32(3600), p.ReliableDataInTransit)
+	require.Equal(t, 2, p.OutgoingSendReliableCommands.Len())
+	queueTestAcknowledgement(p, 42)
+	before := sock.WriteCount()
+	require.NoError(t, host.Flush(t.Context()))
+	require.Equal(t, before+1, sock.WriteCount())
+	require.Equal(t, iprotocol.CommandSendReliable, host.removeSentReliableCommand(p, 1, 0))
+	require.NoError(t, host.Flush(t.Context()))
+	require.Equal(t, uint32(3600), p.ReliableDataInTransit)
+	require.Equal(t, 1, p.OutgoingSendReliableCommands.Len())
+}
+
+func TestFlushThrottlesWholeUnreliablePackets(t *testing.T) {
+	host, sock := newSizedTestHost(t, 1400)
+	p := mustConnectedPeer(t, host)
+	p.PacketThrottle = packetThrottleScale / 2
+	for range packetThrottleScale {
+		require.NoError(t, host.Send(p, 0, &core.Packet{Data: make([]byte, 2000)}))
+	}
+	require.NoError(t, host.Flush(t.Context()))
+	require.Zero(t, p.OutgoingCommands.Len())
+	require.Equal(t, 32, sock.WriteCount())
+	for i := 0; i < sock.WriteCount(); i += 2 {
+		_, first := mustSingleCommand(t, sock.MustWrite(t, i).Payload)
+		_, last := mustSingleCommand(t, sock.MustWrite(t, i+1).Payload)
+		require.Equal(t, first.(iprotocol.SendFragment).StartSequenceNumber, last.(iprotocol.SendFragment).StartSequenceNumber)
+	}
+}
+
+func TestFlushZeroThrottleStillDisconnects(t *testing.T) {
+	host, sock := newSizedTestHost(t, 1400)
+	p := mustConnectedPeer(t, host)
+	p.PacketThrottle = 0
+	for range packetThrottleScale {
+		require.NoError(t, host.Send(p, 0, &core.Packet{Data: []byte("drop")}))
+	}
+	require.NoError(t, host.DisconnectLater(t.Context(), p, 123))
+	require.NoError(t, host.Flush(t.Context()))
+	require.Equal(t, 1, sock.WriteCount())
+	_, cmd := mustSingleCommand(t, sock.MustWrite(t, 0).Payload)
+	require.IsType(t, iprotocol.Disconnect{}, cmd)
+}
