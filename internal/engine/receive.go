@@ -102,7 +102,10 @@ func (h *Host) Service(ctx context.Context, timeout uint32) (Event, error) {
 }
 
 func (h *Host) receiveIncoming(ctx context.Context) error {
-	buf := make([]byte, maximumUDPDatagramSize)
+	if h.receiveBuffer == nil {
+		h.receiveBuffer = make([]byte, maximumUDPDatagramSize)
+	}
+	buf := h.receiveBuffer
 	readCtx := ctx
 	for packets := 0; packets < 256; packets++ {
 		n, addr, err := h.socket.ReadPacket(readCtx, buf)
@@ -115,6 +118,10 @@ func (h *Host) receiveIncoming(ctx context.Context) error {
 		}
 		if err := h.handleIncomingDatagram(buf[:n], addr); err != nil {
 			return err
+		}
+		if h.intercepted != nil {
+			// Leave the remaining datagrams for the next Service call.
+			return nil
 		}
 		// Once one datagram has arrived, drain only what the kernel has already
 		// buffered. Waiting again would delay a ready event until the original
@@ -132,11 +139,16 @@ func (h *Host) handleIncomingDatagram(payload []byte, addr core.Address) error {
 			return err
 		}
 		if decision.Result == core.InterceptResultConsume && decision.Event != nil {
+			// An interceptor may return a slice of the reusable read buffer.
+			packet := decision.Event.Packet
+			if packet != nil {
+				packet = &core.Packet{Data: append([]byte(nil), packet.Data...), Flags: packet.Flags}
+			}
 			h.intercepted = &Event{
 				Type:      decision.Event.Type,
 				ChannelID: decision.Event.ChannelID,
 				Data:      decision.Event.Data,
-				Packet:    decision.Event.Packet,
+				Packet:    packet,
 			}
 		}
 		if decision.Result == core.InterceptResultConsume {
@@ -988,22 +1000,30 @@ func (h *Host) dispatchReliableCommands(p *peer.Peer, channel *peer.Channel) {
 }
 
 func (h *Host) dispatchUnreliableCommands(p *peer.Peer, channel *peer.Channel) {
-	// Two passes mirror enet_protocol_dispatch_incoming_unreliable_commands:
-	// pass 1 prunes anything stranded behind an advanced reliable anchor so the
-	// dispatch pass sees a clean head, pass 2 walks consecutive in-order entries
-	// until the first ineligible one. Mixing drop and dispatch in a single loop
-	// can leave droppable items behind a head that halts dispatch on an
-	// incomplete fragment train.
-	for elem := channel.IncomingUnreliableCommands.Front(); elem != nil; {
+	// Walk backwards so a newer complete packet can supersede incomplete
+	// fragments on the current reliable anchor. Keep an unfinished tail:
+	// its remaining fragments can still arrive out of order.
+	newerComplete := false
+	for elem := channel.IncomingUnreliableCommands.Back(); elem != nil; {
 		cmd := elem.Value()
-		next := elem.Next()
-		if cmd.Command.Header.Command != protocol.CommandSendUnsequenced && shouldDropUnreliable(channel, cmd) {
-			channel.IncomingUnreliableCommands.Remove(elem)
-			if cmd.Packet != nil {
-				p.ReleaseWaitingData(checkedUint32FromInt(len(cmd.Packet.Data)))
+		prev := elem.Prev()
+		if cmd.Command.Header.Command != protocol.CommandSendUnsequenced {
+			drop := shouldDropUnreliable(channel, cmd)
+			if !drop && cmd.ReliableSequenceNumber == channel.IncomingReliableSequenceNumber {
+				if cmd.IsComplete() {
+					newerComplete = true
+				} else {
+					drop = newerComplete
+				}
+			}
+			if drop {
+				channel.IncomingUnreliableCommands.Remove(elem)
+				if cmd.Packet != nil {
+					p.ReleaseWaitingData(checkedUint32FromInt(len(cmd.Packet.Data)))
+				}
 			}
 		}
-		elem = next
+		elem = prev
 	}
 
 	moved := false

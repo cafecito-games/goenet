@@ -379,3 +379,25 @@ func flattenBuffers(buffers [][]byte) []byte {
 	}
 	return out
 }
+
+func TestInterceptPreservesBurstOrderAndPayload(t *testing.T) {
+	host, sock := newReceiveHost(t, func(cfg *core.Config) {
+		cfg.Intercept = interceptFunc(func(_ netip.AddrPort, payload []byte) (core.InterceptDecision, error) {
+			return core.InterceptDecision{
+				Result: core.InterceptResultConsume,
+				Event:  &core.Event{Type: core.EventReceive, Packet: &core.Packet{Data: payload}},
+			}, nil
+		})
+	})
+	addr := netip.MustParseAddrPort("127.0.0.1:9001")
+	sock.QueueInbound(addr, []byte("one"))
+	sock.QueueInbound(addr, []byte("two"))
+	first, err := host.Service(t.Context(), 0)
+	require.NoError(t, err)
+	second, err := host.Service(t.Context(), 0)
+	require.NoError(t, err)
+	require.Equal(t, core.EventReceive, first.Type)
+	require.Equal(t, core.EventReceive, second.Type)
+	require.Equal(t, "one", string(first.Packet.Data))
+	require.Equal(t, "two", string(second.Packet.Data))
+}

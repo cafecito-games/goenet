@@ -130,9 +130,6 @@ func (p *sendUnsequencedPayload) WireSize() int {
 }
 
 func (h *Host) queueOutgoingCommand(p *peer.Peer, channelID uint8, packet *core.Packet) error {
-	if err := h.validatePacketSize(p, channelID, packet); err != nil {
-		return err
-	}
 	maxPacketDataLength := h.maxPacketDataLength(p, packet.Flags)
 	if needsFragmentation(packet, maxPacketDataLength) {
 		if packet.Flags&core.PacketFlagReliable != 0 {
@@ -155,10 +152,10 @@ func (h *Host) queueOutgoingCommand(p *peer.Peer, channelID uint8, packet *core.
 			},
 			Payload: &sendUnsequencedPayload{
 				channelID: channelID,
-				data:      append([]byte(nil), packet.Data...),
+				data:      packet.Data,
 			},
 		}
-	} else if packet.Flags&core.PacketFlagReliable != 0 || p.Channels[channelID].OutgoingUnreliableSequenceNumber == math.MaxUint16 {
+	} else if packet.Flags&core.PacketFlagReliable != 0 {
 		command.Command = peer.Command{
 			Header: peer.Header{
 				Command:   protocol.CommandSendReliable,
@@ -167,7 +164,7 @@ func (h *Host) queueOutgoingCommand(p *peer.Peer, channelID uint8, packet *core.
 			},
 			Payload: &sendReliablePayload{
 				channelID: channelID,
-				data:      append([]byte(nil), packet.Data...),
+				data:      packet.Data,
 			},
 		}
 	} else {
@@ -178,7 +175,7 @@ func (h *Host) queueOutgoingCommand(p *peer.Peer, channelID uint8, packet *core.
 			},
 			Payload: &sendUnreliablePayload{
 				channelID: channelID,
-				data:      append([]byte(nil), packet.Data...),
+				data:      packet.Data,
 			},
 		}
 	}
@@ -259,7 +256,7 @@ func (h *Host) queueOutgoingFragments(
 					FragmentNumber:      checkedUint32FromInt(fragmentNumber),
 					TotalLength:         checkedUint32FromInt(len(packet.Data)),
 					FragmentOffset:      checkedUint32FromInt(offset),
-					Data:                append([]byte(nil), packet.Data[offset:end]...),
+					Data:                packet.Data[offset:end:end],
 				},
 			},
 		}
@@ -315,15 +312,18 @@ func (h *Host) Flush(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			if !wroteAny {
-				break
+			if wroteAny {
+				writeBudget--
 			}
-			writeBudget--
 			if h.runtime[p].disconnectLater && p.State == core.PeerStateDisconnectLater && !h.hasOutgoingCommands(p) {
-				// Same as the receive-path call: always hits the no-flush branch.
+				// Throttling can drain the last queued packet without a write.
 				if err := h.Disconnect(ctx, p, h.runtime[p].eventData); err != nil {
 					return err
 				}
+				continue
+			}
+			if !wroteAny {
+				break
 			}
 		}
 	}
@@ -522,24 +522,40 @@ func (h *Host) selectOutgoingBatch(p *peer.Peer) (selected []outgoingSelection, 
 	bodySize := 0
 	hasAck := false
 
+	// Count this datagram's pending bytes as well as earlier writes. Keep
+	// at least one MTU available so a low throttle cannot stall reliability.
+	window := max(p.MTU, h.runtime[p].windowSize*p.PacketThrottle/packetThrottleScale)
+	inFlight := p.ReliableDataInTransit
 	for ackFront != nil || reliableFront != nil || outgoingFront != nil {
 		var next outgoingSelection
 		switch {
 		case ackFront != nil:
 			next = buildAckSelection(ackFront.Value())
 			ackFront = ackFront.Next()
-		case reliableFront == nil:
-			next = buildSelection(outgoingFront.Value(), false)
-			outgoingFront = outgoingFront.Next()
-		case outgoingFront == nil:
-			next = buildSelection(reliableFront.Value(), true)
-			reliableFront = reliableFront.Next()
-		case reliableFront.Value().QueueTime <= outgoingFront.Value().QueueTime:
-			next = buildSelection(reliableFront.Value(), true)
+		case reliableFront != nil && (outgoingFront == nil || reliableFront.Value().QueueTime <= outgoingFront.Value().QueueTime):
+			cmd := reliableFront.Value()
+			if inFlight+uint32(cmd.FragmentLength) > window {
+				// Leave reliable data queued, but let control traffic through.
+				reliableFront = nil
+				continue
+			}
+			inFlight += uint32(cmd.FragmentLength)
+			next = buildSelection(cmd, true)
 			reliableFront = reliableFront.Next()
 		default:
-			next = buildSelection(outgoingFront.Value(), false)
-			outgoingFront = outgoingFront.Next()
+			elem := outgoingFront
+			outgoingFront = elem.Next()
+			if throttleUnreliable(p, elem.Value()) {
+				p.OutgoingCommands.Remove(elem)
+				// Fragments of a logical packet are queued consecutively.
+				for outgoingFront != nil && outgoingFront.Value().FragmentOffset != 0 {
+					elem = outgoingFront
+					outgoingFront = elem.Next()
+					p.OutgoingCommands.Remove(elem)
+				}
+				continue
+			}
+			next = buildSelection(elem.Value(), false)
 		}
 
 		nextHasAck := hasAck || next.requiresAck
@@ -562,6 +578,17 @@ func (h *Host) selectOutgoingBatch(p *peer.Peer) (selected []outgoingSelection, 
 	}
 
 	return selected, nil
+}
+
+// throttleUnreliable samples once per logical packet, even when the first
+// fragment has to wait for the next datagram or a failed write is retried.
+func throttleUnreliable(p *peer.Peer, cmd *peer.OutgoingCommand) bool {
+	if cmd.Packet == nil || cmd.FragmentOffset != 0 || cmd.ThrottleChecked {
+		return false
+	}
+	cmd.ThrottleChecked = true
+	p.PacketThrottleCounter = (p.PacketThrottleCounter + packetThrottleCounter) % packetThrottleScale
+	return p.PacketThrottleCounter >= p.PacketThrottle
 }
 
 // selectionBuffer returns the host's empty, reusable batch buffer. The result

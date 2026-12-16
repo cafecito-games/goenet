@@ -497,3 +497,30 @@ type timeoutError struct{}
 func (timeoutError) Error() string   { return "timeout" }
 func (timeoutError) Timeout() bool   { return true }
 func (timeoutError) Temporary() bool { return true }
+
+func TestReadPacketCancellationInterruptsPendingDeadline(t *testing.T) {
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	defer conn.Close()
+	sock := NewUDP(conn, nil)
+	started := make(chan struct{})
+	sock.readFromUDPAddrPort = func(buf []byte) (int, netip.AddrPort, error) {
+		close(started)
+		return conn.ReadFromUDPAddrPort(buf)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := sock.ReadPacket(ctx, make([]byte, 32))
+		done <- err
+	}()
+	<-started
+	cancel()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("cancellation did not interrupt the read")
+	}
+}

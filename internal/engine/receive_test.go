@@ -1016,3 +1016,33 @@ func mustSingleCommand(t *testing.T, payload []byte) (iprotocol.Header, iprotoco
 
 	return header, command
 }
+
+func TestUnreliableLossDoesNotBlockNewerPacket(t *testing.T) {
+	host, _ := newSizedTestHost(t, 1400)
+	p := mustConnectedPeer(t, host)
+	fragment := iprotocol.SendFragment{
+		StartSequenceNumber: 1, TotalLength: 2000, FragmentCount: 2, Data: make([]byte, 1374),
+	}
+	require.Equal(t, inboundAccept, host.handleSendUnreliableFragment(p, fragment))
+	require.Equal(t, inboundAccept, host.handleSendUnreliable(p, iprotocol.SendUnreliable{
+		UnreliableSequenceNumber: 2, Data: []byte("later"),
+	}))
+	event, ok := host.dispatchEvent()
+	require.True(t, ok)
+	require.Equal(t, "later", string(event.Packet.Data))
+	require.Zero(t, p.TotalWaitingData)
+	require.Zero(t, p.Channels[0].IncomingUnreliableCommands.Len())
+	fragment.FragmentNumber, fragment.FragmentOffset, fragment.Data = 1, 1374, make([]byte, 626)
+	require.Equal(t, inboundIgnore, host.handleSendUnreliableFragment(p, fragment))
+}
+
+func BenchmarkServiceIdle(b *testing.B) {
+	host := NewHost(core.DefaultConfig(), discardSocket{}, 77)
+	ctx := b.Context()
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := host.Service(ctx, 0); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

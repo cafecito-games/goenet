@@ -84,6 +84,7 @@ type Host struct {
 	dispatchQ      []*peer.Peer
 	runtime        map[*peer.Peer]*peerRuntime
 	intercepted    *Event
+	receiveBuffer  []byte
 	nextConnectID  uint32
 	nextGeneration uint64
 	sessionIDSeed  uint8
@@ -188,6 +189,16 @@ func (h *Host) AddPeer(addr core.Address, state core.PeerState) *peer.Peer {
 
 // Send queues one outbound packet for a connected peer channel.
 func (h *Host) Send(p *peer.Peer, channelID uint8, packet *core.Packet) error {
+	return h.send(p, channelID, packet, false)
+}
+
+// SendOwned queues an immutable packet already copied by the caller. Multiple
+// peers can share the same snapshot during a broadcast.
+func (h *Host) SendOwned(p *peer.Peer, channelID uint8, packet *core.Packet) error {
+	return h.send(p, channelID, packet, true)
+}
+
+func (h *Host) send(p *peer.Peer, channelID uint8, packet *core.Packet, owned bool) error {
 	if p == nil {
 		return ErrNilPeer
 	}
@@ -204,6 +215,18 @@ func (h *Host) Send(p *peer.Peer, channelID uint8, packet *core.Packet) error {
 		return fmt.Errorf("%w: %d bytes", ErrPacketTooLarge, len(packet.Data))
 	}
 
+	// Advance the reliable anchor before an unreliable sequence would wrap,
+	// including when the logical packet needs multiple fragments.
+	if packet.Flags&(core.PacketFlagReliable|core.PacketFlagUnsequenced) == 0 &&
+		p.Channels[channelID].OutgoingUnreliableSequenceNumber == math.MaxUint16 {
+		packet = &core.Packet{Data: packet.Data, Flags: packet.Flags | core.PacketFlagReliable}
+	}
+	if err := h.validatePacketSize(p, channelID, packet); err != nil {
+		return err
+	}
+	if !owned {
+		packet = &core.Packet{Data: append([]byte(nil), packet.Data...), Flags: packet.Flags}
+	}
 	return h.queueOutgoingCommand(p, channelID, packet)
 }
 

@@ -64,7 +64,7 @@ func (s *UDP) ReadPacket(ctx context.Context, buf []byte) (int, core.Address, er
 			return 0, core.Address{}, err
 		}
 
-		n, addr, err := s.readFromUDPAddrPort(buf)
+		n, addr, err := s.readWithCancellation(ctx, buf)
 		if err == nil {
 			coreAddr, convErr := AddressFromAddrPort(addr)
 			if convErr != nil {
@@ -94,6 +94,25 @@ func (s *UDP) ReadPacket(ctx context.Context, buf []byte) (int, core.Address, er
 		s.logger.Error("socket read failed", "err", err)
 		return 0, core.Address{}, err
 	}
+}
+
+// readWithCancellation interrupts a blocking read even if the context has
+// a distant deadline. Wait for an active callback before the next read can
+// set its deadline. Polls already have a one-millisecond bound.
+func (s *UDP) readWithCancellation(ctx context.Context, buf []byte) (int, netip.AddrPort, error) {
+	if ctx.Done() == nil || isNonblockingRead(ctx) {
+		return s.readFromUDPAddrPort(buf)
+	}
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = s.setReadDeadline(time.Now())
+		close(done)
+	})
+	n, addr, err := s.readFromUDPAddrPort(buf)
+	if !stop() {
+		<-done
+	}
+	return n, addr, err
 }
 
 // WritePacket writes one datagram to addr.

@@ -32,6 +32,7 @@ type OutgoingCommand struct {
 	FragmentOffset           uint32
 	FragmentLength           uint16
 	SendAttempts             uint16
+	ThrottleChecked          bool
 	Command                  Command
 	Packet                   *core.Packet
 }

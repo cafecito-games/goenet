@@ -30,6 +30,7 @@ type InterceptDecision struct {
 }
 
 // Interceptor can consume a received raw UDP packet before protocol decoding and optionally synthesize a service event.
+// The payload is valid only during Intercept. The host copies any returned event packet.
 type Interceptor interface {
 	Intercept(addr netip.AddrPort, payload []byte) (InterceptDecision, error)
 }
