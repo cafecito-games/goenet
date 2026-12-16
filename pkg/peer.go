@@ -91,18 +91,24 @@ func (p *Peer) lockedRaw() (*peer.Peer, error) {
 	if p == nil || p.host == nil {
 		return nil, ErrNilPeer
 	}
-	p.host.mu.Lock()
-	if p.host.closed.Load() {
-		p.host.mu.Unlock()
-		return nil, ErrHostClosed
+	if err := p.host.lockOpen(); err != nil {
+		return nil, err
 	}
-	if p.raw == nil {
+	raw, err := p.host.rawPeerLocked(p)
+	if err != nil {
 		p.host.mu.Unlock()
+	}
+	return raw, err
+}
+
+// rawPeerLocked checks ownership before reading fields guarded by h.mu.
+// The caller must hold h.mu.
+func (h *Host) rawPeerLocked(p *Peer) (*peer.Peer, error) {
+	if p == nil || p.host != h || p.raw == nil {
 		return nil, ErrNilPeer
 	}
 	if p.generation != p.raw.Generation {
-		p.host.detachPeer(p.raw, p)
-		p.host.mu.Unlock()
+		h.detachPeer(p.raw, p)
 		return nil, ErrNilPeer
 	}
 	return p.raw, nil

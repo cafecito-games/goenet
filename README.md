@@ -218,14 +218,31 @@ Packet delivery semantics are selected per packet via `Packet.Flags`:
 | `PacketFlagReliable` | Reliable Ordered | Strict in-order per channel | Yes | Yes |
 | `PacketFlagUnsequenced` | Unreliable Unsequenced | No sequence ordering (deduplicated window) | No | No (must fit peer MTU) |
 
-`Peer.Send` and `Host.Broadcast` copy `Packet.Data` before queuing, so callers can safely reuse or mutate their byte slice immediately after the call returns.
+`Peer.Send`, `Host.SendBatch`, and `Host.Broadcast` copy `Packet.Data` before queuing, so callers can safely reuse or mutate their byte slice immediately after the call returns.
 
 ### Event Loop & Flushing
 
 - **`Host.Service(ctx, timeout)`** drives protocol timers, retransmissions, acknowledgements, and socket reads, returning the next user-visible `Event`.
   - A positive `timeout` blocks up to that duration waiting for traffic when idle; `timeout <= 0` polls without blocking.
   - `EventNone` indicates internal protocol work completed or `timeout` elapsed with no user-facing event.
-- **`Connect`, `Send`, `Broadcast`, and `DisconnectLater` queue commands** in memory rather than writing to the socket immediately. They are transmitted on the next `Service` tick, or immediately when you call **`Host.Flush(ctx)`**.
+- **`Connect`, `Send`, `SendBatch`, `Broadcast`, and `DisconnectLater` queue commands** in memory rather than writing to the socket immediately. They are transmitted on the next `Service` tick, or immediately when you call **`Host.Flush(ctx)`**.
+
+Use **`Host.SendBatch`** to queue packets for multiple peers or channels with one host lock acquisition. Each entry follows `Peer.Send` rules. The host still packs UDP datagrams per peer during flushing.
+
+```go
+pending := []goenet.OutgoingPacket{
+	{Peer: first, ChannelID: 0, Packet: update},
+	{Peer: second, ChannelID: 0, Packet: update},
+}
+queued, err := host.SendBatch(pending)
+pending = pending[queued:]
+if err != nil {
+	// For a packet error, pending[0] failed. Fix or skip it before retrying.
+	return err
+}
+```
+
+The count covers complete packets accepted into the queue, including packets that need fragmentation. It says nothing about delivery. A peer from another host fails with `ErrNilPeer`. Keep batches bounded so `Service` can run between submissions.
 
 ### Peer Lifecycle & Disconnection
 
@@ -368,7 +385,7 @@ _ = relay.SetProfile(lagrelay.Profile{UpDelayMS: 120, DownDelayMS: 120, LossPerc
 
 Full API documentation is available on [pkg.go.dev](https://pkg.go.dev/github.com/cafecito-games/goenet/pkg).
 
-- **Host Lifecycle & Operations:** `Listen`, `NewHost`, `(*Host).Connect`, `(*Host).Service`, `(*Host).Flush`, `(*Host).Broadcast`, `(*Host).BandwidthLimit`, `(*Host).Config`, `(*Host).LocalAddrPort`, `(*Host).LocalAddr`, `(*Host).Close`
+- **Host Lifecycle & Operations:** `Listen`, `NewHost`, `(*Host).Connect`, `(*Host).Service`, `(*Host).Flush`, `(*Host).SendBatch`, `(*Host).Broadcast`, `(*Host).BandwidthLimit`, `(*Host).Config`, `(*Host).LocalAddrPort`, `(*Host).LocalAddr`, `(*Host).Close`
 - **Peer Operations:** `(*Peer).Send`, `(*Peer).Disconnect`, `(*Peer).DisconnectLater`, `(*Peer).DisconnectNow`, `(*Peer).Reset`, `(*Peer).State`, `(*Peer).RemoteAddrPort`, `(*Peer).RemoteAddr`, `PeerSender` (embeddable interface for consumer mocks/wrappers)
 - **Core Types:** `Config`, `Packet`, `PacketFlag`, `Event`, `EventType`, `PeerState`, `Address`, `Checksummer`, `Compressor`, `Interceptor`, `InterceptDecision`, `InterceptResult`
 

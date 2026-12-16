@@ -64,6 +64,9 @@ func TestHostConcurrentServiceAndOps(t *testing.T) {
 			for time.Now().Before(deadline) {
 				_ = peer.State()
 				_ = peer.Send(0, &goenet.Packet{Data: []byte("ping"), Flags: goenet.PacketFlagReliable})
+				_, _ = client.SendBatch([]goenet.OutgoingPacket{
+					{Peer: peer, Packet: &goenet.Packet{Data: []byte("batch")}},
+				})
 				_ = client.BandwidthLimit(0, 0)
 				select {
 				case <-stop:
