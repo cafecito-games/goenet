@@ -23,7 +23,7 @@ import (
 // ErrHostClosed is returned by host operations after Close has been called.
 var ErrHostClosed = errors.New("goenet: host closed")
 
-// ErrNilPeer is returned when a method is invoked on a nil or zero-value peer handle.
+// ErrNilPeer reports a nil, zero-value, detached, or foreign peer handle.
 var ErrNilPeer = errors.New("goenet: nil peer")
 
 // Host is the public root for ENet-compatible peer management.
@@ -177,6 +177,45 @@ func (h *Host) Flush(ctx context.Context) error {
 	h.engine.SetServiceTime(h.nowMs())
 
 	return h.normalizeRuntimeError(h.engine.Flush(ctx))
+}
+
+// OutgoingPacket identifies one packet and its destination for [Host.SendBatch].
+type OutgoingPacket struct {
+	Peer      *Peer
+	ChannelID uint8
+	Packet    *Packet
+}
+
+// SendBatch queues packets in slice order under one host lock, without flushing.
+// Each peer must belong to h or SendBatch returns [ErrNilPeer]. As with
+// [Peer.Send], callers can reuse the payload buffers after the call returns.
+//
+// On the first error, packets[:queued] remain queued and packets[queued:] are
+// unsent. The caller can correct or skip packets[queued] before retrying the
+// remaining suffix. An empty batch succeeds on an open host.
+func (h *Host) SendBatch(packets []OutgoingPacket) (queued int, err error) {
+	// Keep caller buffer copies outside the critical section, as in Peer.Send.
+	copies := make([]*Packet, len(packets))
+	for i, out := range packets {
+		copies[i] = copyPacketIn(out.Packet)
+	}
+
+	if err := h.lockOpen(); err != nil {
+		return 0, err
+	}
+	defer h.mu.Unlock()
+	h.engine.SetServiceTime(h.nowMs())
+
+	for i, out := range packets {
+		raw, err := h.rawPeerLocked(out.Peer)
+		if err != nil {
+			return i, err
+		}
+		if err := h.engine.Send(raw, out.ChannelID, copies[i]); err != nil {
+			return i, err
+		}
+	}
+	return len(packets), nil
 }
 
 // Broadcast queues a packet for every currently connected peer. Per-peer Send errors

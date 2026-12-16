@@ -6,7 +6,7 @@ package goenet
 import "github.com/cafecito-games/goenet/internal/engine"
 
 // Sentinel errors returned by the packet-send surface (Peer.Send,
-// Host.Broadcast) and the flush surface (Host.Flush). They are re-exported from
+// Host.SendBatch, Host.Broadcast) and Host.Flush. They are re-exported from
 // the internal engine so callers can classify failures with errors.Is instead
 // of matching on error strings.
 //
