@@ -57,7 +57,34 @@ func Listen(addr string, cfg Config) (*Host, error) {
 		return nil, err
 	}
 
-	return newHost(cfg, conn)
+	return ListenUDP(conn, cfg)
+}
+
+// ListenUDP creates a host from a bound, unconnected UDP socket, allowing callers to tune
+// socket options first. It takes ownership of conn, closing it on failure or
+// when the host is closed. The caller must stop using conn before this call.
+func ListenUDP(conn *net.UDPConn, cfg Config) (*Host, error) {
+	if conn == nil {
+		return nil, errors.New("goenet: nil UDP connection")
+	}
+	// The engine supplies a destination on every write and owns all deadlines.
+	if conn.RemoteAddr() != nil {
+		_ = conn.Close()
+		return nil, errors.New("goenet: UDP connection must be unconnected")
+	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	sock := isocket.NewUDP(conn, cfg.Logger)
+	host, err := newHostWithSocket(cfg, sock)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	host.localAddr = cloneNetAddr(conn.LocalAddr())
+	host.logger.Debug("host started", "addr", host.localAddr)
+	return host, nil
 }
 
 // NewHost creates a public host bound to an ephemeral local UDP port.
@@ -67,7 +94,7 @@ func NewHost(cfg Config) (*Host, error) {
 		return nil, err
 	}
 
-	return newHost(cfg, conn)
+	return ListenUDP(conn, cfg)
 }
 
 // Config returns the host configuration snapshot.
@@ -290,18 +317,6 @@ func (h *Host) normalizeRuntimeError(err error) error {
 		return ErrHostClosed
 	}
 	return err
-}
-
-func newHost(cfg Config, conn *net.UDPConn) (*Host, error) {
-	sock := isocket.NewUDP(conn, cfg.Logger)
-	host, err := newHostWithSocket(cfg, sock)
-	if err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	host.localAddr = cloneNetAddr(conn.LocalAddr())
-	host.logger.Debug("host started", "addr", host.localAddr)
-	return host, nil
 }
 
 func newHostWithSocket(cfg Config, sock isocket.DatagramSocket) (*Host, error) {

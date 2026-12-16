@@ -1698,3 +1698,43 @@ func mustSingleCommand(t *testing.T, payload []byte) (protocol.Header, protocol.
 
 	return header, command
 }
+
+func TestListenUDPOwnership(t *testing.T) {
+	_, err := ListenUDP(nil, DefaultConfig())
+	require.Error(t, err)
+	for _, valid := range []bool{true, false} {
+		conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		require.NoError(t, err)
+		addr := conn.LocalAddr().(*net.UDPAddr)
+		cfg := DefaultConfig()
+		if !valid {
+			cfg.PeerCount = -1
+		}
+		host, err := ListenUDP(conn, cfg)
+		if valid {
+			require.NoError(t, err)
+			require.Equal(t, addr.AddrPort(), host.LocalAddrPort())
+			require.NoError(t, host.Close())
+		} else {
+			require.Error(t, err)
+		}
+		require.ErrorIs(t, conn.SetReadDeadline(time.Time{}), net.ErrClosed)
+	}
+}
+
+func TestListenUDPRejectsUnusableSocket(t *testing.T) {
+	closed, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	require.NoError(t, closed.Close())
+	_, err = ListenUDP(closed, DefaultConfig())
+	require.ErrorIs(t, err, net.ErrClosed)
+
+	remote, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = remote.Close() })
+	connected, err := net.DialUDP("udp4", nil, remote.LocalAddr().(*net.UDPAddr))
+	require.NoError(t, err)
+	_, err = ListenUDP(connected, DefaultConfig())
+	require.Error(t, err)
+	require.ErrorIs(t, connected.SetDeadline(time.Time{}), net.ErrClosed)
+}
