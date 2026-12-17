@@ -1079,6 +1079,11 @@ func (h *Host) dispatchEvent() (Event, bool) {
 		switch p.State {
 		case core.PeerStateConnectionPending, core.PeerStateConnectionSucceeded:
 			p.State = core.PeerStateConnected
+			// A peer has one dispatch slot. Data queued behind the handshake
+			// needs another turn after the application sees EventConnect.
+			if p.DispatchedCommands.Len() > 0 {
+				h.enqueuePeerDispatch(p)
+			}
 			return Event{
 				Type: core.EventConnect,
 				Peer: p,
@@ -1355,7 +1360,16 @@ func canReceiveOnChannel(p *peer.Peer, channelID uint8) bool {
 	if int(channelID) >= len(p.Channels) {
 		return false
 	}
-	return p.State == core.PeerStateConnected || p.State == core.PeerStateDisconnectLater
+	// Both post-handshake states have completed verification. The first
+	// payload can follow the ACK in the same datagram or receive drain,
+	// before dispatchEvent publishes EventConnect.
+	switch p.State {
+	case core.PeerStateConnectionPending, core.PeerStateConnectionSucceeded,
+		core.PeerStateConnected, core.PeerStateDisconnectLater:
+		return true
+	default:
+		return false
+	}
 }
 
 func reliableSequenceWithinWindow(anchor, sequence uint16) bool {
