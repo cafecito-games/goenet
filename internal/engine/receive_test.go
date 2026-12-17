@@ -19,6 +19,11 @@ import (
 )
 
 func TestServiceCompletesServerSideConnectFlow(t *testing.T) {
+	for _, coalesced := range []bool{false, true} {
+		t.Run(fmt.Sprintf("coalesced=%t", coalesced), func(t *testing.T) { checkServerHandshake(t, coalesced) })
+	}
+}
+func checkServerHandshake(t *testing.T, coalesced bool) {
 	addr := netip.MustParseAddrPort("127.0.0.1:9001")
 	host, sock := newReceiveHost(t, func(cfg *core.Config) {
 		cfg.PeerCount = 1
@@ -83,21 +88,23 @@ func TestServiceCompletesServerSideConnectFlow(t *testing.T) {
 		t.Fatalf("verify outgoing peer id = %d, want %d", verify.OutgoingPeerID, raw.IncomingPeerID)
 	}
 
-	sock.QueueInbound(addr, marshalDatagram(
-		iprotocol.Header{
-			PeerID:    raw.IncomingPeerID,
-			SessionID: raw.IncomingSessionID,
-		},
-		iprotocol.Acknowledge{
-			Header: iprotocol.CommandHeader{
-				ChannelID:              0xFF,
-				ReliableSequenceNumber: 2,
-			},
-			ReceivedReliableSequenceNumber: verify.Header.ReliableSequenceNumber,
-			ReceivedSentTime:               verifyHeader.SentTime,
-		},
-	))
-
+	header := iprotocol.Header{PeerID: raw.IncomingPeerID, SessionID: raw.IncomingSessionID, Flags: iprotocol.HeaderFlagSentTime, SentTime: 0x3333}
+	ack := iprotocol.Acknowledge{
+		Header:                         iprotocol.CommandHeader{ChannelID: 0xFF, ReliableSequenceNumber: 2},
+		ReceivedReliableSequenceNumber: verify.Header.ReliableSequenceNumber, ReceivedSentTime: verifyHeader.SentTime,
+	}
+	first := iprotocol.SendReliable{Header: iprotocol.CommandHeader{ChannelID: 0, ReliableSequenceNumber: 1}, Data: []byte("join")}
+	// An unverified peer cannot inject data even with the correct session ID.
+	early := first
+	early.Data = []byte("premature")
+	sock.QueueInbound(addr, marshalDatagram(header, early))
+	if coalesced {
+		sock.QueueInbound(addr, marshalDatagram(header, ack, first))
+	} else {
+		sock.QueueInbound(addr, marshalDatagram(header, ack))
+		sock.QueueInbound(addr, marshalDatagram(header, first))
+	}
+	sock.QueueInbound(addr, marshalDatagram(header, first)) // duplicate
 	event, err = host.Service(context.Background(), 0)
 	if err != nil {
 		t.Fatal(err)
@@ -114,6 +121,15 @@ func TestServiceCompletesServerSideConnectFlow(t *testing.T) {
 	if raw.State != core.PeerStateConnected {
 		t.Fatalf("peer state = %d, want %d", raw.State, core.PeerStateConnected)
 	}
+	event, err = host.Service(context.Background(), 0)
+	require.NoError(t, err)
+	require.Equal(t, core.EventReceive, event.Type)
+	require.Same(t, raw, event.Peer)
+	require.Equal(t, "join", string(event.Packet.Data))
+	event, err = host.Service(context.Background(), 0)
+	require.NoError(t, err)
+	require.Equal(t, core.EventNone, event.Type)
+
 }
 
 func TestServiceDispatchesInboundReliableReceiveAndQueuesAck(t *testing.T) {
