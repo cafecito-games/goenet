@@ -19,6 +19,7 @@ import (
 // UDP adapts a net.UDPConn to the engine's datagram socket interface.
 type UDP struct {
 	conn                *net.UDPConn
+	poll                func([]byte) (int, core.Address, error)
 	logger              *slog.Logger
 	setReadDeadline     func(time.Time) error
 	readFromUDPAddrPort func([]byte) (int, netip.AddrPort, error)
@@ -41,6 +42,7 @@ func WithNonblockingRead(ctx context.Context) context.Context {
 func NewUDP(conn *net.UDPConn, logger *slog.Logger) *UDP {
 	return &UDP{
 		conn:                conn,
+		poll:                newPollReader(conn),
 		logger:              core.ComponentLogger(logger, "socket"),
 		setReadDeadline:     conn.SetReadDeadline,
 		readFromUDPAddrPort: conn.ReadFromUDPAddrPort,
@@ -56,6 +58,16 @@ func (s *UDP) ReadPacket(ctx context.Context, buf []byte) (int, core.Address, er
 	}
 
 	for {
+		if s.poll != nil && isNonblockingRead(ctx) {
+			n, addr, err := s.poll(buf)
+			if errors.Is(err, syscall.ECONNREFUSED) {
+				if err := ctx.Err(); err != nil {
+					return 0, core.Address{}, err
+				}
+				continue
+			}
+			return n, addr, err
+		}
 		if err := s.setReadDeadline(nextPollDeadline(ctx)); err != nil {
 			if shouldSuppressClosedConnError(err) {
 				return 0, core.Address{}, err
@@ -98,7 +110,7 @@ func (s *UDP) ReadPacket(ctx context.Context, buf []byte) (int, core.Address, er
 
 // readWithCancellation interrupts a blocking read even if the context has
 // a distant deadline. Wait for an active callback before the next read can
-// set its deadline. Polls already have a one-millisecond bound.
+// set its deadline. Fallback polls already have a one-millisecond bound.
 func (s *UDP) readWithCancellation(ctx context.Context, buf []byte) (int, netip.AddrPort, error) {
 	if ctx.Done() == nil || isNonblockingRead(ctx) {
 		return s.readFromUDPAddrPort(buf)
