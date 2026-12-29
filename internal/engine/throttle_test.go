@@ -5,19 +5,62 @@ package engine
 
 import (
 	"context"
+	"math"
 	"testing"
 
 	"github.com/cafecito-games/goenet/internal/core"
 	ipeer "github.com/cafecito-games/goenet/internal/peer"
 	iprotocol "github.com/cafecito-games/goenet/internal/protocol"
+	"github.com/stretchr/testify/require"
 )
+
+func TestUnmatchedAcknowledgementDoesNotSeedRTT(t *testing.T) {
+	host, _ := newTestHost(t)
+	raw := mustConnectedPeer(t, host)
+	host.handleAcknowledge(raw, iprotocol.Acknowledge{ReceivedReliableSequenceNumber: 1})
+	require.False(t, raw.RTTMeasured)
+	require.Equal(t, defaultRoundTripTimeout, raw.RoundTripTime)
+}
+
+func TestPacketLossWindowCountsCommittedCommandsAcrossClockWrap(t *testing.T) {
+	host, sock := newTestHost(t)
+	raw := mustConnectedPeer(t, host)
+	host.SetServiceTime(math.MaxUint32 - 4999)
+	queueTestAcknowledgement(raw, 4)
+	require.NoError(t, host.Send(raw, 0, &core.Packet{Data: []byte("unreliable")}))
+	require.NoError(t, host.Send(raw, 0, &core.Packet{Data: []byte("reliable"), Flags: core.PacketFlagReliable}))
+	sock.SetWriteError(assertErr("write failed"))
+	require.Error(t, host.Flush(t.Context()))
+	require.Zero(t, raw.PacketsSent)
+	sock.SetWriteError(nil)
+	require.NoError(t, host.Flush(t.Context()))
+	require.Equal(t, 1, sock.WriteCount())
+	require.Equal(t, uint32(2), raw.PacketsSent)
+
+	host.SetServiceTime(4999)
+	require.NoError(t, host.Flush(t.Context()))
+	require.False(t, raw.PacketLossMeasured)
+	host.SetServiceTime(5000)
+	require.NoError(t, host.Flush(t.Context()))
+	require.True(t, raw.PacketLossMeasured)
+	require.Zero(t, raw.PacketLoss)
+	require.Zero(t, raw.PacketsSent)
+}
+
+func TestPacketLossCapsCrossWindowTimeoutsWithoutOverflow(t *testing.T) {
+	raw := &ipeer.Peer{PacketsSent: 32_768, PacketsLost: 65_536, TotalPacketsLost: 65_536}
+	updatePacketLoss(raw)
+	require.Equal(t, uint32(ipeer.PacketLossScale/8), raw.PacketLoss)
+	require.Zero(t, raw.PacketsLost)
+	require.Equal(t, uint32(65_536), raw.TotalPacketsLost)
+}
 
 func TestAcknowledgeUpdatesRoundTripVarianceAndThrottleWindow(t *testing.T) {
 	host, _ := newTestHost(t)
 	raw := mustConnectedPeer(t, host)
 	host.serviceTime = 2100
 
-	raw.LastReceiveTime = 1
+	raw.RTTMeasured = true
 	raw.PacketThrottle = 10
 	raw.PacketThrottleLimit = 32
 	raw.PacketThrottleAcceleration = 2

@@ -14,7 +14,7 @@ import (
 
 // TestHostConcurrentServiceAndOps verifies the documented "Host is safe for
 // concurrent use" contract: a Service goroutine and several other goroutines
-// each calling Send/Connect/State/BandwidthLimit/Reset at once must not race or panic.
+// each reading peer state and stats or sending and resetting must not race or panic.
 func TestHostConcurrentServiceAndOps(t *testing.T) {
 	t.Parallel()
 
@@ -63,6 +63,7 @@ func TestHostConcurrentServiceAndOps(t *testing.T) {
 			defer wg.Done()
 			for time.Now().Before(deadline) {
 				_ = peer.State()
+				_, _ = peer.Stats()
 				_ = peer.Send(0, &goenet.Packet{Data: []byte("ping"), Flags: goenet.PacketFlagReliable})
 				_, _ = client.SendBatch([]goenet.OutgoingPacket{
 					{Peer: peer, Packet: &goenet.Packet{Data: []byte("batch")}},

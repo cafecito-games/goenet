@@ -15,6 +15,9 @@ import (
 const _ = uint(len(Peer{}.UnsequencedWindow)*32) - uint(protocol.UnsequencedWindowSize)
 const _ = uint(protocol.UnsequencedWindowSize) - uint(len(Peer{}.UnsequencedWindow)*32)
 
+// PacketLossScale is ENet's fixed-point representation of 100% packet loss.
+const PacketLossScale = 1 << 16
+
 // Peer carries the internal ENet-oriented state for a remote endpoint.
 //
 // Peer is intentionally treated by the engine as a struct-of-fields data layer
@@ -51,8 +54,13 @@ type Peer struct {
 	LastReceiveTime                uint32
 	NextTimeout                    uint32
 	EarliestTimeout                uint32
+	PacketLossEpoch                uint32
+	PacketsSent                    uint32
 	PacketsLost                    uint32
 	TotalPacketsLost               uint32
+	PacketLoss                     uint32
+	PacketLossMeasured             bool
+	RTTMeasured                    bool
 	PacketThrottle                 uint32
 	PacketThrottleLimit            uint32
 	PacketThrottleCounter          uint32

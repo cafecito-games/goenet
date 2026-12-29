@@ -7,6 +7,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"time"
 
 	"github.com/cafecito-games/goenet/internal/core"
 	"github.com/cafecito-games/goenet/internal/peer"
@@ -61,10 +62,10 @@ type PeerSender interface {
 // returned from Service, the host detaches its internal binding from the
 // handle. Any path that resets locally without a terminal event—including
 // Reset, DisconnectNow, and handshake-state Disconnect or DisconnectLater—
-// detaches the handle immediately after succeeding. Subsequent operations
-// return ErrNilPeer; State returns PeerStateDisconnected and remote-address
-// accessors report no address. Re-using the same engine peer slot for a new
-// session allocates a fresh public Peer; stale handles are never rebound.
+// detaches the handle immediately after succeeding. Subsequent sends and
+// disconnects return ErrNilPeer. State returns PeerStateDisconnected, Stats
+// reports false, and remote-address accessors report no address. Reusing a
+// slot for a new session allocates a fresh Peer. Stale handles are never rebound.
 //
 // # Concurrency
 //
@@ -149,6 +150,47 @@ func (p *Peer) RemoteAddrPort() netip.AddrPort {
 	}
 	defer p.host.mu.Unlock()
 	return raw.Address.AddrPort()
+}
+
+// PeerStats is a snapshot of the local host's estimates for one peer session.
+type PeerStats struct {
+	// RoundTripTime and RoundTripTimeVariance are ENet's smoothed RTT and
+	// deviation estimates, with millisecond resolution. Until RTTMeasured
+	// is true they hold the initial values of 500 ms and zero.
+	RoundTripTime         time.Duration
+	RoundTripTimeVariance time.Duration
+
+	// PacketLoss is a ratio from 0 to 1. Each window divides reliable command
+	// timeouts by all outgoing commands sent, including retries and unreliable
+	// traffic but excluding acknowledgements. ENet weights the new ratio by
+	// 1/8 and the previous estimate by 7/8, starting at zero, in units of 1/65536.
+	PacketLoss float64
+
+	// RTTMeasured reports whether an acknowledgement has supplied an RTT sample.
+	RTTMeasured bool
+	// PacketLossMeasured reports whether a window has completed. A window
+	// starts with the first send and closes on the first Service or Flush
+	// that processes the peer at least 10 seconds later.
+	PacketLossMeasured bool
+}
+
+// Stats returns a snapshot of the peer's connection statistics. It is safe
+// for concurrent use. The second result is false for a nil or detached peer,
+// a reused slot, or a closed host. A valid peer can still be waiting for
+// its first measurement. See [PeerStats].
+func (p *Peer) Stats() (PeerStats, bool) {
+	raw, err := p.lockedRaw()
+	if err != nil {
+		return PeerStats{}, false
+	}
+	defer p.host.mu.Unlock()
+	return PeerStats{
+		RoundTripTime:         time.Duration(raw.RoundTripTime) * time.Millisecond,
+		RoundTripTimeVariance: time.Duration(raw.RoundTripTimeVariance) * time.Millisecond,
+		PacketLoss:            float64(raw.PacketLoss) / peer.PacketLossScale,
+		RTTMeasured:           raw.RTTMeasured,
+		PacketLossMeasured:    raw.PacketLossMeasured,
+	}, true
 }
 
 // Send queues a packet for transmission to the peer.
