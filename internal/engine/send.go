@@ -13,6 +13,7 @@ import (
 	"github.com/cafecito-games/goenet/internal/core"
 	"github.com/cafecito-games/goenet/internal/peer"
 	"github.com/cafecito-games/goenet/internal/protocol"
+	"github.com/cafecito-games/goenet/internal/timeutil"
 )
 
 const (
@@ -23,6 +24,7 @@ const (
 	sendUnsequencedCommandSize        = protocol.SendUnsequencedCommandSize
 	sendFragmentCommandSize           = protocol.SendFragmentCommandSize
 	maximumDatagramsPerPeerFlush      = int(protocol.MaximumPacketCommands)
+	packetLossInterval                = 10_000 // milliseconds
 )
 
 type outgoingSelection struct {
@@ -288,9 +290,10 @@ func (h *Host) Flush(ctx context.Context) error {
 	}
 
 	for _, p := range h.peers {
-		// Most slots are idle or Disconnected on a large host. Timeouts, pings,
-		// and throttle updates reach Flush only as queued commands, so a peer
-		// with nothing queued has nothing Flush could do.
+		// Finish an active loss window even if the peer has since gone idle.
+		if p.PacketsSent > 0 && timeutil.Difference(h.serviceTime, p.PacketLossEpoch) >= packetLossInterval {
+			updatePacketLoss(p)
+		}
 		if !hasQueuedOutgoing(p) {
 			continue
 		}
@@ -329,6 +332,17 @@ func (h *Host) Flush(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// updatePacketLoss mirrors ENet's fixed-point moving average. A timeout may
+// belong to a send in the previous window, so cap the sample at 100%. Widen
+// before scaling to avoid overflow at 65536 timeouts.
+func updatePacketLoss(p *peer.Peer) {
+	sample := uint64(p.PacketsLost) * peer.PacketLossScale / uint64(p.PacketsSent)
+	p.PacketLoss = (7*p.PacketLoss + min(sample, peer.PacketLossScale)) / 8
+	p.PacketLossMeasured = true
+	p.PacketsSent = 0
+	p.PacketsLost = 0
 }
 
 // flushPeerDatagram prepares, writes, and commits at most one datagram for p.
@@ -468,6 +482,11 @@ func (h *Host) commitPreparedDatagram(p *peer.Peer, datagram preparedDatagram) {
 		}
 
 		cmd := removeCommittedCommand(p, item)
+		// ENet counts each sent command, including retries, but not ACKs.
+		if p.PacketsSent == 0 {
+			p.PacketLossEpoch = h.serviceTime
+		}
+		p.PacketsSent++
 
 		if !item.requiresAck {
 			continue

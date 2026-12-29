@@ -1072,6 +1072,9 @@ func assertStalePeer(t *testing.T, stale *Peer, sock *testsupport.FakeSocket) {
 	t.Helper()
 	baselineWrites := sock.WriteCount()
 
+	stats, ok := stale.Stats()
+	assert.False(t, ok)
+	assert.Zero(t, stats)
 	assert.Equal(t, PeerStateDisconnected, stale.State())
 	assert.Nil(t, stale.RemoteAddr())
 	assert.False(t, stale.RemoteAddrPort().IsValid())
@@ -1328,6 +1331,9 @@ func TestInvalidPeerHandleAccessorsAndOperations(t *testing.T) {
 			assert.Equal(t, tt.wantState, tt.peer.State())
 			assert.Nil(t, tt.peer.RemoteAddr())
 			assert.False(t, tt.peer.RemoteAddrPort().IsValid())
+			stats, ok := tt.peer.Stats()
+			assert.False(t, ok)
+			assert.Zero(t, stats)
 
 			operations := []struct {
 				name string
@@ -1391,6 +1397,9 @@ func TestClosedHostAndPeerOperationsReturnErrHostClosed(t *testing.T) {
 
 	assert.Nil(t, peer.RemoteAddr())
 	assert.False(t, peer.RemoteAddrPort().IsValid())
+	stats, ok := peer.Stats()
+	assert.False(t, ok)
+	assert.Zero(t, stats)
 
 	peerOperations := []struct {
 		name string

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"time"
 
 	"github.com/cafecito-games/goenet/internal/core"
 	"github.com/cafecito-games/goenet/internal/peer"
@@ -79,11 +80,7 @@ func (h *Host) Service(ctx context.Context, timeout uint32) (Event, error) {
 	if err := h.Flush(ctx); err != nil {
 		return Event{}, err
 	}
-	receiveCtx := ctx
-	if timeout == 0 {
-		receiveCtx = socket.WithNonblockingRead(ctx)
-	}
-	if err := h.receiveIncoming(receiveCtx); err != nil {
+	if err := h.receiveIncoming(ctx, timeout); err != nil {
 		return Event{}, err
 	}
 	if h.intercepted != nil {
@@ -97,18 +94,28 @@ func (h *Host) Service(ctx context.Context, timeout uint32) (Event, error) {
 	if event, ok := h.dispatchEvent(); ok {
 		return event, nil
 	}
-	h.serviceTime += timeout
 	return Event{}, nil
 }
 
-func (h *Host) receiveIncoming(ctx context.Context) error {
+func (h *Host) receiveIncoming(ctx context.Context, timeout uint32) error {
 	if h.receiveBuffer == nil {
 		h.receiveBuffer = make([]byte, maximumUDPDatagramSize)
 	}
 	buf := h.receiveBuffer
 	readCtx := ctx
+	var start time.Time
+	if timeout == 0 {
+		readCtx = socket.WithNonblockingRead(ctx)
+	} else {
+		start = time.Now()
+	}
 	for packets := 0; packets < 256; packets++ {
 		n, addr, err := h.socket.ReadPacket(readCtx, buf)
+		if packets == 0 && timeout > 0 {
+			// The first read may block. Include its actual wait in RTT samples
+			// and in the timestamps of any replies sent during this tick.
+			h.serviceTime += uint32(time.Since(start).Milliseconds()) //nolint:gosec // ENet time wraps at 32 bits.
+		}
 		if err != nil {
 			// EOF or a tick-scoped deadline both mean "no more packets to drain".
 			if errors.Is(err, io.EOF) || errors.Is(err, context.DeadlineExceeded) {
@@ -552,8 +559,16 @@ func (h *Host) handleAcknowledge(p *peer.Peer, command protocol.Acknowledge) boo
 		return false
 	}
 
+	commandNumber := h.removeSentReliableCommand(p, command.ReceivedReliableSequenceNumber, command.Header.ChannelID)
+	if commandNumber == protocol.CommandNone {
+		// Duplicate or unmatched acknowledgements carry no new sample.
+		return false
+	}
+
+	// LastReceiveTime also advances for datagrams without acknowledgements.
+	// Seed the estimator with the first sample instead of smoothing in 500 ms.
 	roundTripTime := maxUint32(timeutil.Difference(h.serviceTime, receivedSentTime), 1)
-	if p.LastReceiveTime > 0 {
+	if p.RTTMeasured {
 		peerThrottle(p, roundTripTime)
 		p.RoundTripTimeVariance -= p.RoundTripTimeVariance / 4
 		if roundTripTime >= p.RoundTripTime {
@@ -568,6 +583,7 @@ func (h *Host) handleAcknowledge(p *peer.Peer, command protocol.Acknowledge) boo
 	} else {
 		p.RoundTripTime = roundTripTime
 		p.RoundTripTimeVariance = (roundTripTime + 1) / 2
+		p.RTTMeasured = true
 	}
 
 	if p.RoundTripTime < p.LowestRoundTripTime {
@@ -587,7 +603,6 @@ func (h *Host) handleAcknowledge(p *peer.Peer, command protocol.Acknowledge) boo
 	p.LastReceiveTime = maxUint32(h.serviceTime, 1)
 	p.EarliestTimeout = 0
 
-	commandNumber := h.removeSentReliableCommand(p, command.ReceivedReliableSequenceNumber, command.Header.ChannelID)
 	if p.State == core.PeerStateAcknowledgingConnect {
 		if commandNumber != protocol.CommandVerifyConnect {
 			return false

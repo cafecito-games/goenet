@@ -32,6 +32,7 @@ Built for multiplayer games and real-time networked applications, `goenet` speak
   - [Delivery Modes](#delivery-modes)
   - [Event Loop & Flushing](#event-loop--flushing)
   - [Peer Lifecycle & Disconnection](#peer-lifecycle--disconnection)
+  - [Connection Statistics](#connection-statistics)
   - [Concurrency](#concurrency)
 - [Configuration & Extensibility](#configuration--extensibility)
   - [Host Configuration](#host-configuration)
@@ -259,6 +260,25 @@ The count covers complete packets accepted into the queue, including packets tha
 - Subsequent calls on the stale handle return `ErrNilPeer` and `State()` reports `PeerStateDisconnected`.
 - If the engine later reuses the underlying peer slot for a new client, the new session receives a fresh `*Peer` instance. Stale handles are never silently rebound to another connection.
 
+### Connection Statistics
+
+Call `Peer.Stats()` on either side of a connection to read a snapshot while the host is running. The second result is `false` for a nil, detached, or stale handle, or after the host closes.
+
+```go
+if stats, ok := peer.Stats(); ok {
+	if stats.RTTMeasured {
+		log.Printf("RTT %s, variance %s", stats.RoundTripTime, stats.RoundTripTimeVariance)
+	}
+	if stats.PacketLossMeasured {
+		log.Printf("packet loss %.2f%%", 100*stats.PacketLoss)
+	}
+}
+```
+
+The first matching acknowledgement replaces ENet's initial 500 ms RTT and zero variance. Both estimates are `time.Duration` values with millisecond resolution. A peer can be connected before it has an RTT sample.
+
+`PacketLoss` ranges from 0 to 1. Each window starts with an outgoing command and closes when `Service` or `Flush` processes the peer at least 10 seconds later. The sample counts reliable command timeouts divided by commands sent, including retries, control commands, and unreliable traffic, but excluding acknowledgements. Loss of unreliable traffic alone is undetectable. The estimate starts at zero and gives each new sample 1/8 of the weight, retaining 7/8 of the previous estimate. Idle periods without sends leave it unchanged.
+
 ### Concurrency
 
 All public methods on `Host` and `Peer` are **safe for concurrent use** across goroutines.
@@ -386,8 +406,8 @@ _ = relay.SetProfile(lagrelay.Profile{UpDelayMS: 120, DownDelayMS: 120, LossPerc
 Full API documentation is available on [pkg.go.dev](https://pkg.go.dev/github.com/cafecito-games/goenet/pkg).
 
 - **Host Lifecycle & Operations:** `Listen`, `NewHost`, `(*Host).Connect`, `(*Host).Service`, `(*Host).Flush`, `(*Host).SendBatch`, `(*Host).Broadcast`, `(*Host).BandwidthLimit`, `(*Host).Config`, `(*Host).LocalAddrPort`, `(*Host).LocalAddr`, `(*Host).Close`
-- **Peer Operations:** `(*Peer).Send`, `(*Peer).Disconnect`, `(*Peer).DisconnectLater`, `(*Peer).DisconnectNow`, `(*Peer).Reset`, `(*Peer).State`, `(*Peer).RemoteAddrPort`, `(*Peer).RemoteAddr`, `PeerSender` (embeddable interface for consumer mocks/wrappers)
-- **Core Types:** `Config`, `Packet`, `PacketFlag`, `Event`, `EventType`, `PeerState`, `Address`, `Checksummer`, `Compressor`, `Interceptor`, `InterceptDecision`, `InterceptResult`
+- **Peer Operations:** `(*Peer).Send`, `(*Peer).Disconnect`, `(*Peer).DisconnectLater`, `(*Peer).DisconnectNow`, `(*Peer).Reset`, `(*Peer).State`, `(*Peer).Stats`, `(*Peer).RemoteAddrPort`, `(*Peer).RemoteAddr`, `PeerSender` (embeddable interface for consumer mocks/wrappers)
+- **Core Types:** `Config`, `Packet`, `PacketFlag`, `Event`, `EventType`, `PeerState`, `PeerStats`, `Address`, `Checksummer`, `Compressor`, `Interceptor`, `InterceptDecision`, `InterceptResult`
 
 ---
 
