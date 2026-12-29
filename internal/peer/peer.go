@@ -58,7 +58,7 @@ type Peer struct {
 	PacketsSent                    uint32
 	PacketsLost                    uint32
 	TotalPacketsLost               uint32
-	PacketLoss                     uint32
+	PacketLoss                     uint64
 	PacketLossMeasured             bool
 	RTTMeasured                    bool
 	PacketThrottle                 uint32

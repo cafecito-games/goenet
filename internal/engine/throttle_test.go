@@ -50,7 +50,7 @@ func TestPacketLossWindowCountsCommittedCommandsAcrossClockWrap(t *testing.T) {
 func TestPacketLossCapsCrossWindowTimeoutsWithoutOverflow(t *testing.T) {
 	raw := &ipeer.Peer{PacketsSent: 32_768, PacketsLost: 65_536, TotalPacketsLost: 65_536}
 	updatePacketLoss(raw)
-	require.Equal(t, uint32(ipeer.PacketLossScale/8), raw.PacketLoss)
+	require.Equal(t, uint64(ipeer.PacketLossScale/8), raw.PacketLoss)
 	require.Zero(t, raw.PacketsLost)
 	require.Equal(t, uint32(65_536), raw.TotalPacketsLost)
 }

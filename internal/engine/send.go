@@ -339,7 +339,7 @@ func (h *Host) Flush(ctx context.Context) error {
 // before scaling to avoid overflow at 65536 timeouts.
 func updatePacketLoss(p *peer.Peer) {
 	sample := uint64(p.PacketsLost) * peer.PacketLossScale / uint64(p.PacketsSent)
-	p.PacketLoss = (7*p.PacketLoss + uint32(min(sample, peer.PacketLossScale))) / 8
+	p.PacketLoss = (7*p.PacketLoss + min(sample, peer.PacketLossScale)) / 8
 	p.PacketLossMeasured = true
 	p.PacketsSent = 0
 	p.PacketsLost = 0
